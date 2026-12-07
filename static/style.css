@@ -759,6 +759,10 @@ button.btn-danger:hover {
   display: flex;
 }
 
+.modal-overlay[hidden] {
+  display: none;
+}
+
 .modal-content {
   background: var(--panel);
   border: 1px solid var(--border);
@@ -990,6 +994,14 @@ button.btn-danger:hover {
   justify-content: space-between;
   padding: 16px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.library-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   flex-shrink: 0;
 }
 
@@ -1772,6 +1784,73 @@ button.btn-danger:hover {
 
 .inline-message.success {
   border-left-color: var(--accent);
+}
+
+#upload-file,
+#upload-destination {
+  width: 100%;
+}
+
+#upload-destination-help code {
+  background: var(--bg);
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 0.9em;
+}
+
+#upload-destination-row {
+  display: flex;
+  gap: 8px;
+}
+
+.upload-destination-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.upload-picker-actions {
+  display: flex;
+  gap: 8px;
+}
+
+#upload-dest-picker-modal .modal-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-back {
+  background: none;
+  border: none;
+  font-size: 20px;
+  line-height: 1;
+  padding: 0 4px;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.modal-back:hover {
+  color: var(--accent);
+}
+
+#upload-dest-picker-modal .modal-content {
+  max-width: 560px;
+}
+
+#upload-dest-picker-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+#upload-modal .modal-content {
+  max-width: 520px;
+}
+
+#upload-modal .spinner[hidden] {
+  display: none;
 }
 
 .form-preview {
