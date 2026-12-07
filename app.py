@@ -14,6 +14,12 @@ from precision_scheduler import PrecisionScheduler, parse_playlist_text, CCTV_LI
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024
 
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({"error": "File terlalu besar. Batas upload aplikasi adalah 2 GiB."}), 413
+
+
 # --- Config (override via environment variables, see README) ---
 app.secret_key = os.environ.get("DASHBOARD_SECRET_KEY", "please-change-this-secret-key")
 ADMIN_USERNAME = os.environ.get("DASHBOARD_USERNAME", "admin")
@@ -227,10 +233,11 @@ def api_browse():
 @app.route("/api/upload-video", methods=["POST"])
 @login_required
 def api_upload_video():
-    uploaded = request.files.get("file")
+    uploads = request.files.getlist("files")
     destination = request.form.get("path", "")
-    if not uploaded or not uploaded.filename:
-        return jsonify({"error": "Pilih file video atau ZIP"}), 400
+    uploads = [uploaded for uploaded in uploads if uploaded and uploaded.filename]
+    if not uploads:
+        return jsonify({"error": "Pilih satu atau lebih file video"}), 400
 
     try:
         destination_path = safe_path(destination)
@@ -239,53 +246,26 @@ def api_upload_video():
     if not os.path.isdir(destination_path):
         return jsonify({"error": "Folder tujuan tidak ditemukan"}), 404
 
-    filename = os.path.basename(uploaded.filename.replace("\\", "/"))
-    extension = os.path.splitext(filename)[1].lower()
-    if extension == ".mp4":
+    targets = []
+    for uploaded in uploads:
+        filename = os.path.basename(uploaded.filename.replace("\\", "/"))
+        if not filename.lower().endswith(ALLOWED_EXT):
+            return jsonify({"error": f"Format video tidak didukung: {filename}"}), 400
         target_path = os.path.join(destination_path, filename)
-        if os.path.exists(target_path):
-            return jsonify({"error": "File dengan nama yang sama sudah ada"}), 409
-        uploaded.save(target_path)
-        return jsonify({"message": "Video berhasil diunggah", "count": 1})
-
-    if extension != ".zip":
-        return jsonify({"error": "Format file harus .mp4 atau .zip"}), 400
+        if os.path.exists(target_path) or any(target_path == existing for existing, _ in targets):
+            return jsonify({"error": f"File dengan nama yang sama sudah ada: {filename}"}), 409
+        targets.append((target_path, uploaded))
 
     try:
-        archive = zipfile.ZipFile(uploaded.stream)
-        video_entries = []
-        for entry in archive.infolist():
-            if entry.is_dir():
-                continue
-            entry_path = entry.filename.replace("\\", "/")
-            if entry_path.startswith("/") or any(part in ("", ".", "..") for part in entry_path.split("/")):
-                return jsonify({"error": "ZIP berisi path file tidak aman"}), 400
-            if not entry_path.lower().endswith(ALLOWED_EXT):
-                continue
-            video_entries.append((entry, entry_path))
-        if not video_entries:
-            return jsonify({"error": "ZIP tidak berisi video yang didukung"}), 400
+        for target_path, uploaded in targets:
+            uploaded.save(target_path)
+    except OSError as error:
+        for target_path, _uploaded in targets:
+            if os.path.exists(target_path):
+                os.remove(target_path)
+        return jsonify({"error": f"Gagal menyimpan video: {error}"}), 500
 
-        root = os.path.realpath(destination_path)
-        targets = []
-        for entry, entry_path in video_entries:
-            target_path = os.path.realpath(os.path.join(destination_path, *entry_path.split("/")))
-            if os.path.commonpath((root, target_path)) != root:
-                return jsonify({"error": "ZIP berisi path file tidak aman"}), 400
-            if os.path.exists(target_path) or any(target_path == existing for existing, _ in targets):
-                return jsonify({"error": f"File dengan nama yang sama sudah ada: {entry_path}"}), 409
-            targets.append((target_path, entry))
-
-        for target_path, _entry in targets:
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-        for target_path, entry in targets:
-            with archive.open(entry) as source, open(target_path, "xb") as target:
-                while chunk := source.read(1024 * 1024):
-                    target.write(chunk)
-    except (zipfile.BadZipFile, OSError, RuntimeError, ValueError) as error:
-        return jsonify({"error": f"ZIP gagal diekstrak: {error}"}), 400
-
-    return jsonify({"message": "Video dari ZIP berhasil diunggah", "count": len(targets)})
+    return jsonify({"message": "Video berhasil diunggah", "count": len(targets)})
 
 
 @app.route("/api/video-duration", methods=["POST"])

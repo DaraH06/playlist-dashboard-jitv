@@ -372,8 +372,18 @@ function initUploadModal() {
     submit.querySelector(".spinner").hidden = false;
     message.hidden = true;
     try {
+      data.delete("files");
+      for (const file of fileInput.files) data.append("files", file);
       const response = await fetch("/api/upload-video", { method: "POST", body: data });
-      const result = await response.json();
+      const responseText = await response.text();
+      let result;
+      try {
+        result = JSON.parse(responseText);
+      } catch {
+        throw new Error(response.status === 413
+          ? "File terlalu besar untuk diunggah. Periksa batas ukuran upload server."
+          : `Server mengembalikan respons tidak valid (HTTP ${response.status}).`);
+      }
       if (!response.ok) throw new Error(result.error || "Unggahan gagal");
       browseCache.clear();
       browseErrors.clear();
