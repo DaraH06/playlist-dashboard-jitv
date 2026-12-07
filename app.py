@@ -1,6 +1,7 @@
 import os
-from dotenv import load_dotenv
-load_dotenv()
+import re
+import math
+import subprocess
 import json
 import zipfile
 import io
@@ -8,7 +9,7 @@ from functools import wraps
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 from mpv_controller import make_controller, VIDEO_ROOT, ALLOWED_EXT, safe_path
-from precision_scheduler import PrecisionScheduler, parse_playlist_text
+from precision_scheduler import PrecisionScheduler, parse_playlist_text, CCTV_LIVE
 
 app = Flask(__name__)
 
@@ -22,14 +23,74 @@ ADMIN_PASSWORD_HASH = os.environ.get(
     generate_password_hash("changeme123"),
 )
 
+print(f"user : {ADMIN_USERNAME}", flush=True)
+print(f"pass : {ADMIN_PASSWORD_HASH}", flush=True)
+
 PLAYLIST_FILE = os.path.join(os.path.dirname(__file__), "playlist.json")
 FALLBACK_FILE = os.path.join(os.path.dirname(__file__), "fallback_videos.json")
 
-# make_controller() otomatis memilih MockMPVController di Windows (dev)
-# dan MPVController asli di Raspberry Pi (produksi) — tidak perlu edit manual.
-mpv = make_controller()
+SETTINGS_FILE = os.path.join(os.path.dirname(__file__), "settings.json")
+YOUTUBE_INGEST_URL = os.environ.get("YOUTUBE_INGEST_URL", "rtmps://a.rtmps.youtube.com/live2")
 
 
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as file:
+            settings = json.load(file)
+        return settings if isinstance(settings, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_settings(settings):
+    temporary_path = SETTINGS_FILE + ".tmp"
+    with open(temporary_path, "w", encoding="utf-8") as file:
+        json.dump(settings, file, indent=2)
+        file.write("\n")
+    os.replace(temporary_path, SETTINGS_FILE)
+
+
+def is_valid_stream_url(url):
+    if not isinstance(url, str) or not url:
+        return False
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in ("rtmp", "rtmps", "rtsp") and bool(parsed.netloc) and parsed.hostname is not None
+    except ValueError:
+        return False
+
+
+def get_stream_output_config():
+    config = load_settings().get("stream_output", {})
+    if not isinstance(config, dict):
+        config = {}
+    mode = config.get("mode", "url")
+    key = config.get("youtube_key", "")
+    ingest = config.get("youtube_ingest_url", YOUTUBE_INGEST_URL)
+    custom_url = config.get("custom_url", "")
+    fallback_url = os.environ.get("RTMP_TARGET", "")
+    if mode == "youtube" and isinstance(key, str) and key:
+        active_url = f"{ingest}/{key}"
+    elif is_valid_stream_url(custom_url):
+        active_url = custom_url
+    else:
+        active_url = fallback_url if is_valid_stream_url(fallback_url) else ""
+    return config, mode, key, custom_url, active_url
+
+
+def redact_stream_url(url):
+    from urllib.parse import urlsplit, urlunsplit
+    parts = urlsplit(url)
+    if not parts.password:
+        return url
+    host = parts.hostname or ""
+    if parts.port:
+        host += f":{parts.port}"
+    return urlunsplit((parts.scheme, f"{parts.username or '***'}:***@{host}", parts.path, parts.query, parts.fragment))
+
+_, _, _, _, startup_output_url = get_stream_output_config()
+mpv = make_controller(rtmp_url=startup_output_url)
 
 def resolve_playlist_paths(items):
     """Turn a list of relative paths into full paths, silently
@@ -114,6 +175,7 @@ def api_browse():
     """List folders and video files under VIDEO_ROOT/<path>.
     Sandboxed so a crafted path can't escape VIDEO_ROOT."""
     rel_path = request.args.get("path", "")
+    query = request.args.get("q", "").strip().lower()
     try:
         full_dir = safe_path(rel_path)
     except ValueError:
@@ -124,18 +186,26 @@ def api_browse():
 
     folders = []
     files = []
-    try:
-        entries = sorted(os.listdir(full_dir), key=str.lower)
-    except OSError as e:
-        return jsonify({"error": str(e)}), 500
+    if query:
+        # Recursive search across the video library
+        for dirpath, _dirnames, filenames in os.walk(full_dir):
+            for name in filenames:
+                if name.lower().endswith(ALLOWED_EXT) and query in name.lower():
+                    rel = os.path.relpath(os.path.join(dirpath, name), VIDEO_ROOT)
+                    files.append({"name": name, "path": rel.replace("\\", "/")})
+    else:
+        try:
+            entries = sorted(os.listdir(full_dir), key=str.lower)
+        except OSError as e:
+            return jsonify({"error": str(e)}), 500
 
-    for name in entries:
-        full = os.path.join(full_dir, name)
-        entry_rel = os.path.join(rel_path, name).replace("\\", "/").lstrip("/")
-        if os.path.isdir(full):
-            folders.append({"name": name, "path": entry_rel})
-        elif os.path.isfile(full) and name.lower().endswith(ALLOWED_EXT):
-            files.append({"name": name, "path": entry_rel})
+        for name in entries:
+            full = os.path.join(full_dir, name)
+            entry_rel = os.path.join(rel_path, name).replace("\\", "/").lstrip("/")
+            if os.path.isdir(full):
+                folders.append({"name": name, "path": entry_rel})
+            elif os.path.isfile(full) and name.lower().endswith(ALLOWED_EXT):
+                files.append({"name": name, "path": entry_rel})
 
     # breadcrumb segments for the current path
     parts = [p for p in rel_path.split("/") if p]
@@ -151,6 +221,38 @@ def api_browse():
         "folders": folders,
         "files": files,
     })
+
+
+@app.route("/api/video-duration", methods=["POST"])
+@login_required
+def api_video_duration():
+    """Read one selected video's duration without probing the whole library."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Request tidak valid"}), 400
+    rel_path = data.get("path", "")
+    if not isinstance(rel_path, str) or not rel_path.lower().endswith(ALLOWED_EXT):
+        return jsonify({"error": "Format video tidak didukung"}), 400
+    try:
+        full_path = safe_path(rel_path)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Path video tidak valid"}), 400
+    if not os.path.isfile(full_path):
+        return jsonify({"error": "File video tidak ditemukan"}), 404
+
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", full_path],
+            capture_output=True, text=True, timeout=30, check=True,
+        )
+        duration = float(result.stdout.strip())
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError("Durasi tidak valid")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return jsonify({"error": "Durasi video tidak dapat dibaca"}), 422
+
+    return jsonify({"duration": int(round(duration))})
 
 
 @app.route("/api/import-playlist", methods=["POST"])
@@ -247,12 +349,131 @@ def api_set_fallback_videos():
     return jsonify({"status": "ok", "items": valid})
 
 
+# ---------- stream output ----------
+@app.route("/api/stream-output", methods=["GET"])
+@login_required
+def api_get_stream_output():
+    config, mode, key, custom_url, active_url = get_stream_output_config()
+    ingest = config.get("youtube_ingest_url", YOUTUBE_INGEST_URL)
+    return jsonify({"mode": mode, "custom_url": custom_url, "youtube_key_set": bool(key), "active_url": redact_stream_url(active_url) if active_url else ""})
+
+
+@app.route("/api/stream-output", methods=["POST"])
+@login_required
+def api_set_stream_output():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Format permintaan tidak valid"}), 400
+    mode = payload.get("mode")
+    key = payload.get("youtube_key", "")
+    custom_url = payload.get("custom_url", "")
+    if mode not in ("url", "youtube") or not isinstance(key, str) or not isinstance(custom_url, str):
+        return jsonify({"error": "Konfigurasi output tidak valid"}), 400
+    key, custom_url = key.strip(), custom_url.strip()
+    if mode == "url" and custom_url and not is_valid_stream_url(custom_url):
+        return jsonify({"error": "Masukkan URL RTMP, RTMPS, atau RTSP yang valid"}), 400
+    if mode == "youtube" and (not key or len(key) > 256 or any(char.isspace() for char in key)):
+        return jsonify({"error": "Stream key YouTube tidak valid"}), 400
+
+    settings = load_settings()
+    config = settings.get("stream_output", {})
+    if not isinstance(config, dict):
+        config = {}
+    old_mode = config.get("mode", "url")
+    old_key = config.get("youtube_key", "")
+    ingest = os.environ.get("YOUTUBE_INGEST_URL", YOUTUBE_INGEST_URL).rstrip("/")
+    old_active = f"{ingest}/{old_key}" if old_mode == "youtube" and old_key else get_stream_output_config()[4]
+    active_url = f"{ingest}/{key}" if mode == "youtube" else custom_url
+    config.update({"mode": mode, "youtube_key": key, "custom_url": custom_url, "youtube_ingest_url": ingest})
+    settings["stream_output"] = config
+    try:
+        save_settings(settings)
+        new_active_url = active_url if mode == "youtube" else (
+            custom_url if is_valid_stream_url(custom_url) else os.environ.get("RTMP_TARGET", "")
+        )
+        if not is_valid_stream_url(new_active_url):
+            new_active_url = ""
+        pending = False
+        if new_active_url != old_active and new_active_url and hasattr(mpv, "change_output"):
+            mpv.change_output(new_active_url)
+            pending = True
+    except (OSError, RuntimeError) as error:
+        return jsonify({"error": f"Gagal menyimpan atau mengganti publisher: {error}"}), 500
+    return jsonify({
+        "status": "ok",
+        "publisher_restarted": False,
+        "publisher_pending": pending and getattr(mpv, "output_change_pending", lambda: False)(),
+        "publisher_waiting_for_boundary": pending and getattr(mpv, "output_change_waiting_for_boundary", lambda: False)(),
+    })
+
+
 # ---------- named playlists----------
 
 @app.route("/api/named-playlists", methods=["GET"])
 @login_required
 def api_list_named_playlists():
     return jsonify(precision.list_playlists())
+
+
+@app.route("/api/named-playlists", methods=["POST"])
+@login_required
+def api_create_named_playlist():
+    data = request.json
+    if not data:
+        return jsonify({"error": "Invalid request"}), 400
+
+    name = data.get('name', '').strip()
+    description = data.get('description', '').strip()
+    items = data.get('items', [])
+
+    if not name:
+        return jsonify({"error": "Nama playlist wajib diisi"}), 400
+
+    if not re.match(r'^\d{4}-\d{2}-\d{2}$', name):
+        return jsonify({"error": "Format nama harus yyyy-mm-dd"}), 400
+
+    if not items:
+        return jsonify({"error": "Playlist tidak boleh kosong"}), 400
+
+    # Convert to precision playlist format
+    precision_entries = []
+    for item in items:
+        entry_type = item.get('type', 'video')
+        duration = item.get('duration')
+        if entry_type in ('video', 'break', 'live') and (
+            isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0
+        ):
+            return jsonify({"error": "Semua program harus memiliki durasi positif dalam detik"}), 400
+        if entry_type == 'video':
+            precision_entries.append({
+                'start': time_to_seconds(item.get('start_time', '00:00:00')),
+                'duration': duration,
+                'label': item.get('name', ''),
+                'path': item.get('path', ''),
+                'type': 'video'
+            })
+        elif entry_type == 'break':
+            return jsonify({'error': "Tipe item 'break' tidak didukung dalam playlist presisi"}), 400
+        elif entry_type == 'live':
+            precision_entries.append({
+                'start': time_to_seconds(item.get('start_time', '00:00:00')),
+                'duration': duration,
+                'label': item.get('name', 'Live CCTV'),
+                'type': 'live'
+            })
+
+    saved_name = precision.save_playlist(name, precision_entries)
+    return jsonify({"status": "ok", "name": saved_name})
+
+
+def time_to_seconds(time_str):
+    """Convert HH:MM:SS to total seconds."""
+    parts = time_str.split(':')
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    elif len(parts) == 2:
+        return int(parts[0]) * 60 + int(parts[1])
+    return 0
 
 
 @app.route("/api/named-playlists/<name>", methods=["DELETE"])
@@ -422,6 +643,104 @@ def api_precision_playlist_detail(date_name):
     if entries is None:
         return jsonify({"error": "Jadwal tidak ditemukan"}), 404
     return jsonify(entries)
+
+# ---------- Create Playlist ----------
+
+@app.route("/create-playlist")
+@login_required
+def create_playlist():
+    from precision_scheduler import CCTV_LIVE
+    return render_template("form.html", cctv_live=CCTV_LIVE)
+
+
+@app.route("/api/create-playlist", methods=["POST"])
+@login_required
+def api_save_created_playlist():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Format permintaan tidak valid"}), 400
+    name = data.get("name")
+    name = name.strip() if isinstance(name, str) else ""
+    items = data.get("items")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", name):
+        return jsonify({"error": "Format nama harus yyyy-mm-dd"}), 400
+    try:
+        from datetime import date
+        date.fromisoformat(name)
+    except ValueError:
+        return jsonify({"error": "Tanggal playlist tidak valid"}), 400
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "Playlist tidak boleh kosong"}), 400
+
+    from generate_playlist import seconds_to_timecode
+    rows = []
+    precision_entries = []
+    for item in items:
+        if not isinstance(item, dict):
+            return jsonify({"error": "Format item playlist tidak valid"}), 400
+        kind = item.get("type", "video")
+        duration = item.get("duration")
+        start = item.get("start_time")
+        if kind not in ("video", "live", "break"):
+            return jsonify({"error": "Tipe item playlist tidak valid"}), 400
+        if isinstance(duration, bool) or not isinstance(duration, int) or duration <= 0:
+            return jsonify({"error": "Semua program harus memiliki durasi positif dalam detik"}), 400
+        try:
+            if not isinstance(start, str) or not re.fullmatch(r"\d{2,}:\d{2}:\d{2}", start):
+                raise ValueError
+            hours, minutes, seconds = (int(part) for part in start.split(":"))
+            if minutes > 59 or seconds > 59:
+                raise ValueError
+            start_seconds = hours * 3600 + minutes * 60 + seconds
+            if start_seconds >= 172800:
+                return jsonify({"error": "Jam mulai melebihi batas 48 jam"}), 400
+        except (TypeError, ValueError):
+            return jsonify({"error": "Jam mulai tidak valid"}), 400
+
+        if kind == "video":
+            rel_path = item.get("path")
+            try:
+                full_path = safe_path(rel_path)
+            except (TypeError, ValueError):
+                return jsonify({"error": "Path video tidak valid"}), 400
+            if not os.path.isfile(full_path):
+                return jsonify({"error": f"Video tidak ditemukan: {item.get('name', '')}"}), 400
+            normalized_path = os.path.relpath(full_path, VIDEO_ROOT).replace(os.sep, "/")
+            content = f"UTF8{normalized_path}"
+            precision_entries.append({
+                "start": start_seconds, "duration": duration, "end": start_seconds + duration,
+                "label": os.path.basename(normalized_path), "path": normalized_path, "type": "video",
+            })
+        elif kind == "live":
+            content = "srt://live"
+            precision_entries.append({
+                "start": start_seconds, "duration": duration, "end": start_seconds + duration,
+                "label": CCTV_LIVE, "type": "live",
+            })
+        else:
+            return jsonify({"error": "Tipe item 'break' tidak didukung dalam playlist presisi"}), 400
+
+        rows.append((seconds_to_timecode(start_seconds), seconds_to_timecode(duration), content))
+
+    if not rows:
+        return jsonify({"error": "Playlist harus memiliki video atau segmen live"}), 400
+
+    output_dir = os.path.join(os.path.dirname(__file__), "playlist")
+    output_path = os.path.join(output_dir, f"{name}.playlist")
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8", newline="\n") as playlist_file:
+            for row in rows:
+                playlist_file.write("\t".join(row) + "\n")
+    except OSError as exc:
+        return jsonify({"error": f"Gagal menyimpan file playlist: {exc}"}), 500
+
+    try:
+        precision.save_playlist(name, precision_entries)
+    except (ValueError, OSError, TypeError) as exc:
+        app.logger.exception("Gagal mendaftarkan jadwal playlist %s", name)
+        return jsonify({"error": "Gagal mendaftarkan jadwal playlist"}), 500
+    return jsonify({"status": "ok", "name": name, "path": f"playlist/{name}.playlist"})
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, threaded=True)

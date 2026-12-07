@@ -27,16 +27,20 @@ import threading
 import time
 from datetime import datetime
 from logger import ffmpeg_logger
+from logger import ffmpeg_stats_srcdebug as src_debug
+from logger import ffmpeg_stats_pubdebug as pub_debug
 # ---------------------------------------------------------------------------
 # Konstanta / env
 # ---------------------------------------------------------------------------
 
 RTMP_URL     = os.environ.get("RTMP_TARGET", "")
-ENCODER      = os.environ.get("DASHBOARD_ENCODER", "libx264")
-FPS          = os.environ.get("DASHBOARD_FPS", "25")
-WIDTH        = os.environ.get("DASHBOARD_WIDTH", "1920")
-HEIGHT       = os.environ.get("DASHBOARD_HEIGHT", "1080")
-BITRATE      = os.environ.get("DASHBOARD_BITRATE", "8500k")
+ENCODER      = os.environ.get("ENCODER", "libx264")
+FPS          = os.environ.get("FPS", "25")
+WIDTH        = os.environ.get("VIDEO_WIDTH", "1920")
+HEIGHT       = os.environ.get("VIDEO_HEIGHT", "1080")
+BITRATE      = os.environ.get("VIDEO_BITRATE", "8500k")
+AUDIO_SAMPLE = os.environ.get("AUDIO_SAMPLE_RATE", "48000")
+AUDIO_BITRATE= os.environ.get("AUDIO_BITRATE", "128k")
 
 # Re-use the duration formatter from mpv_controller.
 from mpv_controller import format_duration
@@ -63,8 +67,8 @@ def _build_source_cmd(input_path, seek_seconds, encoder, fps, loop=False):
         cmd += ["-ss", str(float(seek_seconds))]
 
     if is_stream:
-        cmd += ["-use_wallclock_as_timestamps", "1"]
         cmd += ["-fflags", "+genpts+discardcorrupt+nobuffer", "-flags", "low_delay"]
+        cmd += ["-rw_timeout", "5000000"]
         cmd += ["-i", input_path]
     else:
         cmd += [
@@ -74,17 +78,12 @@ def _build_source_cmd(input_path, seek_seconds, encoder, fps, loop=False):
             ]
 
     # Normalization filter: scale & pad to target resolution, fix FPS
-    vf = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+    vf = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,fps=fps={fps}:round=near"
 
-    cmd += ["-vf", vf, "-r", fps]
+    cmd += ["-vf", vf]
 
     # Video encode
-    if encoder == "copy":
-        # Force encoding anyway because we need consistent MPEG-TS output for the publisher pipe
-        # "copy" is not recommended for hybrid source switching.
-        actual_encoder = "libx264"
-    else:
-        actual_encoder = encoder
+    actual_encoder = "libx264" if encoder == "copy" else encoder
 
     cmd += [
         "-c:v", actual_encoder,
@@ -92,39 +91,108 @@ def _build_source_cmd(input_path, seek_seconds, encoder, fps, loop=False):
         "-b:v", BITRATE,
         "-maxrate", BITRATE,
         "-bufsize", str(int(BITRATE.replace('k','')) * 2) + "k",
+        "-bsf:v", "h264_mp4toannexb"
     ]
     if actual_encoder == "libx264":
         cmd += ["-preset", "veryfast"]
 
     # Audio normalization
-    cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+    cmd += ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ar", AUDIO_SAMPLE, "-ac", "2",
             "-af", "pan=stereo|c0=c0|c1=c1,aresample=async=1000:min_hard_comp=0.100000:first_pts=0",
             "-avoid_negative_ts", "make_zero"]
 
     # Output to MPEG-TS pipe
-    cmd += ["-f", "mpegts", "pipe:1"]
+    cmd += ["-fps_mode", "cfr", "-fflags", "+genpts+igndts", "-f", "mpegts", "pipe:1"]
 
     print(f"Source CMD:\n {' '.join(cmd)}", flush=True)
     return cmd
 
 
 def _build_publisher_cmd(rtmp_url):
-    """Publisher process: pipe:0 -> copy -> RTMP."""
+    """Publisher process: pipe:0 -> RTMP/RTMPS FLV or RTSP."""
     cmd = [
-        "ffmpeg", "-hide_banner", "-loglevel", "warning", "-y",
+        "ffmpeg", "-hide_banner", "-y",
         "-f", "mpegts",
-        "-analyzeduration", "2000000", "-probesize", "5000000",
+        "-analyzeduration", "5000000", "-probesize", "5000000",
+        "-fflags", "+genpts+igndts",
         "-i", "pipe:0",
         "-c:v", "copy",
-        "-bsf:v", "dump_extra",
+        "-bsf:v", "h264_mp4toannexb",
         "-c:a", "copy",
         "-max_interleave_delta", "0",
-        "-fflags", "+genpts",
-        "-f", "flv", rtmp_url
+        "-fflags", "+genpts+igndts",
     ]
-    print(f"Publisher CMD:\n {' '.join(cmd)}", flush=True)
+    if rtmp_url.startswith("rtsp://"):
+        cmd += ["-f", "rtsp", "-rtsp_transport", "tcp", rtmp_url]
+    else:
+        cmd += ["-f", "flv", rtmp_url]
     return cmd
 
+
+def _read_stream_stderr(proc_ref, logger_obj, error_logger_obj, prefix="[FFmpeg]", lock=None, update_error_cb=None):
+    """
+    Membaca stderr FFmpeg secara real-time dengan memisahkan karakter '\r' (carriage return).
+    """
+    def _reader():
+        last_stat_time = 0.0
+        buffer = ""
+
+        try:
+            # Buka stream binary dan baca per-chunk/karakter agar tahan \r
+            while True:
+                chunk = proc_ref.stderr.read(1024)
+                if not chunk:
+                    break
+
+                text = chunk.decode('utf-8', errors='replace')
+                buffer += text
+
+                # Pecah berdasarkan \n atau \r (karena FFmpeg stat memakai \r)
+                while '\r' in buffer or '\n' in buffer:
+                    # Cari pemisah mana yang muncul duluan
+                    pos_r = buffer.find('\r')
+                    pos_n = buffer.find('\n')
+
+                    if pos_r != -1 and (pos_n == -1 or pos_r < pos_n):
+                        line = buffer[:pos_r]
+                        buffer = buffer[pos_r+1:]
+                    else:
+                        line = buffer[:pos_n]
+                        buffer = buffer[pos_n+1:]
+
+                    l = line.strip()
+                    if not l:
+                        continue
+
+                    # Filter warning yang ingin diabaikan
+                    if "Late SEI is not implemented" in l:
+                        continue
+
+                    # A. STATISTIK PERFORMA LIVE (frame= / fps=)
+                    if "frame=" in l or "fps=" in l or "speed=" in l:
+                        current_time = time.time()
+                        if current_time - last_stat_time >= 2.0:
+                            logger_obj.info(f"{prefix} {l}")
+                            last_stat_time = current_time
+                        continue
+
+                    # B. HEADER INFO INISIALISASI (Disimpan langsung tanpa rate-limit)
+                    if any(k in l.lower() for k in ["input #", "output #", "stream #", "duration:"]):
+                        logger_obj.info(f"{prefix} {l}")
+                        continue
+
+                    # C. LOG ERROR/WARNING
+                    if "error" in l.lower() or "failed" in l.lower() or "corrupt" in l.lower():
+                        error_logger_obj.error(f"{prefix} Error: {l}")
+                        if update_error_cb:
+                            update_error_cb(f"{prefix} {l}")
+
+        except Exception:
+            pass
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    return thread
 
 # ---------------------------------------------------------------------------
 # FFmpegController
@@ -146,6 +214,7 @@ class FFmpegController:
         self._source_proc    = None        # Transient file/stream source
         self._bridge_thread  = None
         self._stop_bridge    = False
+        self._stderr_threads = {}
 
         self._playlist     = []            # list full path
         self._index        = None          # index saat ini di playlist
@@ -155,7 +224,12 @@ class FFmpegController:
         self._last_error   = None          # string error terakhir / None
         self._current_duration_sec = None
         self._current_duration_str = "--:--"
+        self._duration_finished = False
         self._watcher_started = False
+        self._pending_rtmp_url = None      # New output URL to apply at next source boundary
+        self._cutover_pause_until = 0.0
+        self._cutover_in_progress = False
+        self._cutover_lock = threading.Lock()
 
         self._ensure_publisher()
         self._ensure_watcher()
@@ -179,25 +253,125 @@ class FFmpegController:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                     text=False, # binary pipe
+                    bufsize=1
                 )
 
                 # Monitor publisher stderr
                 pub_ref = self._publisher_proc
-                def _read_pub_stderr():
-                    try:
-                        for line in pub_ref.stderr:
-                            l = line.decode('utf-8', errors='replace').rstrip()
-                            if "error" in l.lower():
-                                ffmpeg_logger.error(f"[FFmpeg Publisher Error] {l}")
-                                with self._lock:
-                                    self._last_error = f"[Pub] {l}"
-                    except Exception: pass
-                threading.Thread(target=_read_pub_stderr, daemon=True).start()
+                def _update_pub_error(msg):
+                    with self._lock:
+                         self._last_error = msg
+
+                self._stderr_threads["publisher"] = _read_stream_stderr(
+                    proc_ref=pub_ref,
+                    logger_obj=pub_debug,
+                    error_logger_obj=ffmpeg_logger,
+                    prefix="[Pub]",
+                    update_error_cb=_update_pub_error
+                )
 
             except Exception as e:
                 ffmpeg_logger.critical(f"CRITICAL: Failed to start publisher: {e}")
                 self._last_error = f"Failed to start publisher: {e}"
                 self._publisher_proc = None
+
+    @staticmethod
+    def _stop_process(proc):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        else:
+            proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _stop_publisher(self):
+        proc = self._publisher_proc
+        self._publisher_proc = None
+        if proc is not None:
+            self._stop_process(proc)
+        reader = self._stderr_threads.pop("publisher", None)
+        if reader and reader is not threading.current_thread():
+            reader.join(timeout=2)
+
+    def _apply_pending_output(self):
+        with self._lock:
+            output_url = self._pending_rtmp_url
+            if output_url is None:
+                return
+            self._pending_rtmp_url = None
+            self._stop_publisher()
+            self.rtmp_url = output_url
+            self._ensure_publisher()
+            publisher = self._publisher_proc
+            if publisher is None or publisher.poll() is not None:
+                self._last_error = f"Publisher gagal dimulai untuk output baru: {output_url}"
+                ffmpeg_logger.error(self._last_error)
+                return
+            ffmpeg_logger.info(f"Publisher switched to {output_url!r}")
+
+    def change_output(self, output_url):
+        """Immediately replace publisher and restart source to emit a clean H.264 stream."""
+        with self._cutover_lock:
+            with self._lock:
+                if output_url == self.rtmp_url:
+                    return
+                self._pending_rtmp_url = output_url
+                source = self._source_proc
+                if source is None or source.poll() is not None:
+                    self._apply_pending_output()
+                    return
+
+                self._cutover_in_progress = True
+                position = self._time_pos
+                current_path = self._playlist[self._index]
+                loop = self._loop_file
+                self._stop_bridge = True
+                self._kill_source()
+                self._source_proc = None
+                self._apply_pending_output()
+                self._time_pos = position
+                self._start_proc(current_path, seek_seconds=position, loop=loop)
+                self._cutover_in_progress = False
+                self._stop_bridge = False
+                self._cutover_pause_until = 0.0
+                ffmpeg_logger.info("Output publisher changed; source restarted at keyframe")
+
+    def output_change_pending(self):
+        with self._lock:
+            return self._pending_rtmp_url is not None and self._source_proc is not None and self._source_proc.poll() is None
+
+    def output_change_waiting_for_boundary(self):
+        with self._lock:
+            return self._pending_rtmp_url is not None and (self._loop_file or self._current_source_is_live())
+
+    def pending_output(self):
+        with self._lock:
+            return self._pending_rtmp_url is not None
+
+    def pending_output_url(self):
+        with self._lock:
+            return self._pending_rtmp_url
+
+    def _source_is_live(self, input_path):
+        return input_path.startswith(("rtmp://", "rtmps://", "rtsp://", "srt://", "http://", "https://"))
+
+    def _current_source_is_live(self):
+        with self._lock:
+            return bool(self._playlist and self._index is not None and self._source_is_live(self._playlist[self._index]))
+
+    def _pending_at_idle(self):
+        with self._lock:
+            return self._pending_rtmp_url is not None and not self._loop_file and not self._current_source_is_live() and (self._source_proc is None or self._source_proc.poll() is not None)
+
 
     def _kill_source(self):
         """Hentikan proses source aktif."""
@@ -244,6 +418,7 @@ class FFmpegController:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=False,
+                    bufsize=1
                 )
             except FileNotFoundError:
                 ffmpeg_logger.error("ERROR: FFmpeg command not found!")
@@ -252,17 +427,18 @@ class FFmpegController:
 
             # Monitor source stderr
             src_ref = self._source_proc
-            def _read_src_stderr():
-                try:
-                    for line in src_ref.stderr:
-                        l = line.decode('utf-8', errors='replace').rstrip()
-                        if "error" in l.lower() or "failed" in l.lower():
-                            ffmpeg_logger.error(f"[FFmpeg Source Error] {l}")
-                            with self._lock:
-                                if self._source_proc is src_ref:
-                                    self._last_error = f"[Src] {l}"
-                except Exception: pass
-            threading.Thread(target=_read_src_stderr, daemon=True).start()
+            def _update_src_error(msg):
+                with self._lock:
+                    if self._source_proc is src_ref:
+                       self._last_error = msg
+
+            self._stderr_threads["source"] = _read_stream_stderr(
+                proc_ref=src_ref,
+                logger_obj=src_debug,
+                error_logger_obj=ffmpeg_logger,
+                prefix="[Source]",
+                update_error_cb=_update_src_error
+            )
 
             # Start bridge thread if not running
             if self._bridge_thread is None or not self._bridge_thread.is_alive():
@@ -271,32 +447,39 @@ class FFmpegController:
                 self._bridge_thread.start()
 
     def _bridge_loop(self):
-        """Jembatan data dari source.stdout ke publisher.stdin."""
-        CHUNK_ALIGN = 42112
+        """Bridge source data to publisher, pausing briefly after output cutover."""
+        chunk_size = int(os.environ.get("CHUNK_ALIGN", "42112"))
 
         while not self._stop_bridge:
-            src = None
-            pub = None
             with self._lock:
-                src = self._source_proc
-                pub = self._publisher_proc
+                source = self._source_proc
+                publisher = self._publisher_proc
+                pause_until = self._cutover_pause_until
 
-            if src and pub and src.poll() is None:
-                try:
-                    # Higher buffer for smooth playback
-                    data = src.stdout.read(42112)
-                    if data:
-                        try:
-                            pub.stdin.write(data)
-                            pub.stdin.flush()
-                        except (BrokenPipeError, OSError):
-                            ffmpeg_logger.info("Bridge: Publisher pipe broken, restarting...")
-                            self._ensure_publisher()
-                    else:
-                        time.sleep(0.01)
-                except Exception as e:
-                    time.sleep(0.1)
-            else:
+            if time.monotonic() < pause_until:
+                time.sleep(min(0.1, pause_until - time.monotonic()))
+                continue
+
+            if source is None or source.poll() is not None or publisher is None or publisher.poll() is not None:
+                time.sleep(0.1)
+                continue
+
+            try:
+                data = source.stdout.read(chunk_size)
+                if not data:
+                    time.sleep(0.01)
+                    continue
+                with self._cutover_lock:
+                    with self._lock:
+                        if self._cutover_in_progress:
+                            continue
+                        if self._source_proc is not source or self._publisher_proc is not publisher:
+                            continue
+                        if publisher.poll() is None and publisher.stdin:
+                            publisher.stdin.write(data)
+                            publisher.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError) as error:
+                ffmpeg_logger.warning(f"Bridge write failed: {error}")
                 time.sleep(0.1)
 
     def is_running(self):
@@ -313,6 +496,12 @@ class FFmpegController:
             if src_ok:
                 return False
             return self._index is None or not self._playlist
+
+    def consume_duration_finished(self):
+        with self._lock:
+            finished = self._duration_finished
+            self._duration_finished = False
+            return finished
 
     # ------------------------------------------------------------------
     # Public playback API
@@ -358,6 +547,7 @@ class FFmpegController:
             self._paused     = False
             self._loop_file  = bool(loop)
             self._current_duration_sec = duration
+            self._duration_finished = False
             if duration is not None:
                 self._current_duration_str = format_duration(duration)
             self._start_proc(full_path, seek_seconds=seek_seconds, loop=loop)
@@ -410,6 +600,8 @@ class FFmpegController:
 
             return {
                 "running":              src_alive and pub_alive,
+                "source_alive":         src_alive,
+                "publisher_alive":      pub_alive,
                 "paused":               self._paused,
                 "current_file":         current_file,
                 "playlist_index":       self._index,
@@ -466,37 +658,53 @@ class FFmpegController:
                 if poll_result is None:
                     if not self._paused:
                         self._time_pos += elapsed
-                    continue
-
-                exit_code = poll_result
-                self._source_proc = None
-
-                if self._index is not None:
-                    # Video selesai normal -> next
-                    self._current_duration_sec = None
-                    self._current_duration_str = "--:--"
-                    if (not self._loop_file and self._index is not None
-                            and self._index + 1 < len(self._playlist)):
-                        action = ("next",)
-                    elif self._loop_file and self._index is not None and self._playlist:
-                        action = ("loop",)
+                    if (self._current_duration_sec is not None
+                            and self._time_pos >= self._current_duration_sec):
+                        self._kill_source()
+                        self._source_proc = None
+                        self._current_duration_sec = None
+                        self._current_duration_str = "--:--"
+                        self._index = None
+                        self._time_pos = 0.0
+                        self._loop_file = False
+                        self._paused = False
+                        self._duration_finished = True
                     else:
-                        action = ("idle",)
+                        continue
+                else:
+                    exit_code = poll_result
+                    self._source_proc = None
 
-            if action and action[0] == "next":
-                with self._lock:
-                    if (self._index is not None and self._index + 1 < len(self._playlist)):
-                        self._index += 1
-                        self._time_pos = 0.0
-                        self._start_proc(self._playlist[self._index])
+                    if self._index is not None:
+                        self._current_duration_sec = None
+                        self._current_duration_str = "--:--"
+                        if (not self._loop_file and self._index + 1 < len(self._playlist)):
+                            action = ("next",)
+                        elif self._loop_file and self._playlist:
+                            action = ("loop",)
+                        else:
+                            action = ("idle",)
 
-            elif action and action[0] == "loop":
-                with self._lock:
-                    if self._index is not None and self._playlist:
-                        self._time_pos = 0.0
-                        self._start_proc(self._playlist[self._index], loop=True)
-
-            elif action and action[0] == "idle":
-                with self._lock:
+                if action and action[0] == "idle":
                     self._index = None
                     self._time_pos = 0.0
+                    self._loop_file = False
+                    self._paused = False
+                    if self._pending_rtmp_url is not None and not self._current_source_is_live():
+                        self._apply_pending_output()
+                elif action and action[0] == "next":
+                    with self._lock:
+                        if (self._index is not None and self._index + 1 < len(self._playlist)):
+                            if self._pending_rtmp_url is not None:
+                                self._apply_pending_output()
+                            self._index += 1
+                            self._time_pos = 0.0
+                            self._start_proc(self._playlist[self._index])
+
+                elif action and action[0] == "loop":
+                    with self._lock:
+                        if self._index is not None and self._playlist:
+                            if self._pending_rtmp_url is not None:
+                                self._apply_pending_output()
+                            self._time_pos = 0.0
+                            self._start_proc(self._playlist[self._index], loop=True)
