@@ -85,32 +85,18 @@ function renderFallbackVideos() {
 
 // ---------- Pustaka Video Utama (Folder Tree Figma-style) ----------
 
-async function loadBrowseFolder(path) {
-  if (browseCache.has(path)) return browseCache.get(path);
+async function loadBrowseFolder(path, refresh = false) {
+  if (!refresh && browseCache.has(path)) return browseCache.get(path);
   const data = await api("/api/browse?path=" + encodeURIComponent(path));
   if (data.error) throw new Error(data.error);
   browseCache.set(path, data);
   return data;
 }
 
-function renderLibraryTree(searchResults = null) {
+function renderLibraryTree() {
   const tree = document.getElementById("browse-list");
   tree.innerHTML = "";
   const rootData = browseCache.get("");
-  const searchInput = document.getElementById("library-search-input");
-  const searchQuery = searchInput ? searchInput.value.trim() : "";
-  if (searchQuery) {
-    if (searchResults === null) {
-      tree.appendChild(makeTreeMessage("Mencari video…"));
-      return;
-    }
-    if (!searchResults.length) {
-      tree.appendChild(makeTreeMessage("Tidak ada video yang cocok"));
-      return;
-    }
-    appendFolderContents(tree, { folders: [], files: searchResults });
-    return;
-  }
   if (browseErrors.has("")) {
     tree.appendChild(makeTreeMessage(`Tidak dapat membaca pustaka: ${browseErrors.get("")}`));
   } else if (!rootData) {
@@ -266,17 +252,153 @@ async function toggleFolder(path) {
   }
 }
 
-async function browseTo(path) {
+async function browseTo(path, refresh = false) {
+  const tree = document.getElementById("browse-list");
+  if (refresh && tree) {
+    tree.replaceChildren(makeTreeMessage("Memperbarui pustaka…"));
+  }
   try {
-    await loadBrowseFolder(path);
+    await loadBrowseFolder(path, refresh);
     browseErrors.delete(path);
     if (path) expandedFolders.add(path);
     currentBrowsePath = path;
-    renderLibraryTree();
   } catch (error) {
     browseErrors.set(path, error.message);
+  } finally {
     renderLibraryTree();
   }
+}
+
+function initUploadModal() {
+  const modal = document.getElementById("upload-modal");
+  const form = document.getElementById("upload-form");
+  const fileInput = document.getElementById("upload-file");
+  const destination = document.getElementById("upload-destination");
+  const submit = document.getElementById("btn-submit-upload");
+  const message = document.getElementById("upload-message");
+  const pickerModal = document.getElementById("upload-dest-picker-modal");
+  const pickerBreadcrumb = document.getElementById("upload-dest-picker-breadcrumb");
+  const pickerList = document.getElementById("upload-dest-picker-list");
+  let pickerPath = "";
+  if (!modal || !form || !fileInput || !destination || !submit || !message || !pickerModal || !pickerBreadcrumb || !pickerList) return;
+
+  const close = () => {
+    modal.classList.remove("open");
+    modal.hidden = true;
+  };
+  const closePicker = () => {
+    pickerModal.classList.remove("open");
+    pickerModal.hidden = true;
+  };
+  const open = () => {
+    destination.value = currentBrowsePath;
+    modal.hidden = false;
+    modal.classList.add("open");
+    fileInput.focus();
+  };
+  const selectPickerFolder = () => {
+    destination.value = pickerPath;
+    closePicker();
+  };
+  const pickerGoBack = () => {
+    if (!pickerPath) return;
+    const parent = pickerPath.split('/').slice(0, -1).join('/');
+    pickerBrowseTo(parent);
+  };
+  const pickerBrowseTo = async path => {
+    pickerPath = path;
+    pickerList.replaceChildren(makeTreeMessage("Memuat folder…"));
+    try {
+      const data = await api("/api/browse?path=" + encodeURIComponent(path));
+      const crumbs = [{ name: "Semua Video", path: "" }, ...data.crumbs];
+      pickerBreadcrumb.replaceChildren();
+      crumbs.forEach((crumb, index) => {
+        if (index) pickerBreadcrumb.appendChild(document.createTextNode(" / "));
+        const link = document.createElement("a");
+        link.href = "#";
+        link.textContent = crumb.name;
+        link.onclick = event => { event.preventDefault(); pickerBrowseTo(crumb.path); };
+        pickerBreadcrumb.appendChild(link);
+      });
+      pickerList.replaceChildren();
+      if (!data.folders.length) pickerList.appendChild(makeTreeMessage("Tidak ada subfolder"));
+      data.folders.forEach(folder => {
+        const item = document.createElement("li");
+        const name = document.createElement("span");
+        name.className = "file-name folder-name";
+        name.textContent = `📁 ${folder.name}`;
+        const actions = document.createElement("div");
+        actions.className = "upload-picker-actions";
+        const browse = document.createElement("button");
+        browse.type = "button";
+        browse.className = "btn btn-secondary btn-sm";
+        browse.textContent = "Buka";
+        browse.onclick = () => pickerBrowseTo(folder.path);
+        const choose = document.createElement("button");
+        choose.type = "button";
+        choose.className = "btn btn-primary btn-sm";
+        choose.textContent = "Pilih";
+        choose.onclick = () => { pickerPath = folder.path; selectPickerFolder(); };
+        actions.append(browse, choose);
+        item.append(name, actions);
+        pickerList.appendChild(item);
+      });
+    } catch (error) {
+      pickerList.replaceChildren(makeTreeMessage(`Gagal memuat folder: ${error.message}`));
+    }
+  };
+
+  document.getElementById("btn-open-upload-modal").addEventListener("click", open);
+  document.getElementById("btn-close-upload-modal").addEventListener("click", close);
+  document.getElementById("btn-cancel-upload").addEventListener("click", close);
+  document.getElementById("btn-browse-upload-dest").addEventListener("click", () => {
+    pickerModal.hidden = false;
+    pickerModal.classList.add("open");
+    pickerBrowseTo(destination.value);
+  });
+  document.getElementById("btn-back-upload-dest-picker").addEventListener("click", pickerGoBack);
+  document.getElementById("btn-close-upload-dest-picker").addEventListener("click", closePicker);
+  document.getElementById("btn-select-upload-current-folder").addEventListener("click", selectPickerFolder);
+  pickerModal.addEventListener("click", event => { if (event.target === pickerModal) closePicker(); });
+  modal.addEventListener("click", event => { if (event.target === modal) close(); });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !pickerModal.hidden) closePicker();
+    else if (event.key === "Escape" && !modal.hidden) close();
+  });
+  submit.addEventListener("click", async () => {
+    if (!form.reportValidity()) return;
+    const data = new FormData(form);
+    submit.disabled = true;
+    submit.querySelector(".spinner").hidden = false;
+    message.hidden = true;
+    try {
+      data.delete("files");
+      for (const file of fileInput.files) data.append("files", file);
+      const response = await fetch("/api/upload-video", { method: "POST", body: data });
+      const responseText = await response.text();
+      let result;
+      try {
+        result = JSON.parse(responseText);
+      } catch {
+        throw new Error(response.status === 413
+          ? "File terlalu besar untuk diunggah. Periksa batas ukuran upload server."
+          : `Server mengembalikan respons tidak valid (HTTP ${response.status}).`);
+      }
+      if (!response.ok) throw new Error(result.error || "Unggahan gagal");
+      browseCache.clear();
+      browseErrors.clear();
+      await browseTo(currentBrowsePath, true);
+      form.reset();
+      close();
+    } catch (error) {
+      message.textContent = error.message;
+      message.className = "inline-message error";
+      message.hidden = false;
+    } finally {
+      submit.disabled = false;
+      submit.querySelector(".spinner").hidden = true;
+    }
+  });
 }
 
 // ---------- Status Player: Sudah Diputar / Sedang Diputar / Berikutnya ----------
@@ -911,28 +1033,6 @@ async function loadPlaylistForEdit(dateName) {
 
 function setupEventListeners() {
   // Back button
-  let librarySearchTimer;
-  document.getElementById('library-search-input').addEventListener('input', (event) => {
-    const query = event.currentTarget.value.trim();
-    clearTimeout(librarySearchTimer);
-    if (!query) {
-      renderLibraryTree();
-      return;
-    }
-    renderLibraryTree(null);
-    librarySearchTimer = setTimeout(async () => {
-      try {
-        const data = await api(`/api/browse?q=${encodeURIComponent(query)}`);
-        if (document.getElementById('library-search-input').value.trim() === query) {
-          renderLibraryTree(data.files || []);
-        }
-      } catch (error) {
-        setCreateMessage(`Pencarian video gagal: ${error.message}`, 'error');
-        renderLibraryTree([]);
-      }
-    }, 250);
-  });
-
   document.getElementById('btn-back').addEventListener('click', () => {
     if (scheduleItems.length > 0) {
       if (confirm('Perubahan tidak tersimpan. Yakin ingin keluar?')) {
@@ -1592,7 +1692,17 @@ window.updateSavePreview = updateSavePreview;
 
 // Init DOM (backup)
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initCreatePage);
+  document.addEventListener('DOMContentLoaded', () => {
+    initUploadModal();
+    initCreatePage();
+    if (document.getElementById('browse-list') && !document.body.classList.contains('create-body')) {
+      browseTo('');
+    }
+  });
 } else {
+  initUploadModal();
   initCreatePage();
+  if (document.getElementById('browse-list') && !document.body.classList.contains('create-body')) {
+    browseTo('');
+  }
 }

@@ -93,9 +93,16 @@
 
   <main class="columns">
     <div class="panel library-panel">
-      <h2 style="margin: 12px;">Pustaka Video <span
-          style="font-size: 0.8rem; margin-left: 10px;">(/mnt/videoserver/)</span></h2>
-      <ul id="browse-list" class="library-tree" aria-label="Pustaka Video">
+      <div class="library-header">
+        <div class="library-title-row">
+          <h2>Pustaka Video <span style="font-size: 0.8rem; margin-left: 10px;">(/mnt/videoserver/)</span></h2>
+          <button id="btn-open-upload-modal" class="btn btn-primary btn-sm" type="button" aria-label="Unggah video atau ZIP">+ Tambah Video</button>
+        </div>
+        <div id="library-path" class="library-path">
+          <span class="path-segment" data-path="">Semua Video</span>
+        </div>
+      </div>
+      <ul id="browse-list" class="library-tree" aria-label="Pustaka Video" role="tree">
         <li class="tree-message">Memuat pustaka…</li>
       </ul>
     </div>
@@ -136,6 +143,56 @@
           </thead>
           <tbody id="rundown-tbody"></tbody>
         </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Upload Video -->
+  <div id="upload-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title" hidden>
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="upload-modal-title">Unggah Video</h3>
+        <button class="modal-close" id="btn-close-upload-modal" aria-label="Tutup">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="upload-form" enctype="multipart/form-data">
+          <div class="form-group">
+            <label for="upload-file">Pilih satu atau lebih file video</label>
+            <input type="file" id="upload-file" name="files" accept=".mp4,.mkv,.avi,.mov,.ts,.m4v" multiple required>
+          </div>
+          <div class="form-group">
+            <label for="upload-destination">Folder tujuan (path relatif dari pustaka)</label>
+            <div class="upload-destination-row">
+              <input type="text" id="upload-destination" name="path" placeholder="Kosongkan untuk root, atau contoh: Acara/2026" aria-describedby="upload-destination-help" autocomplete="off" readonly>
+              <button type="button" id="btn-browse-upload-dest" class="btn btn-secondary btn-sm">Browse</button>
+            </div>
+            <p id="upload-destination-help" class="form-hint">Pilih folder yang sudah ada di pustaka melalui Browse. Kosongkan untuk menyimpan di root.</p>
+          </div>
+          <p id="upload-message" class="inline-message" role="status" aria-live="polite" hidden></p>
+        </form>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-cancel-upload" class="btn btn-secondary" type="button">Batal</button>
+        <button id="btn-submit-upload" class="btn btn-primary" type="button">
+          <span class="btn-text">Unggah</span>
+          <span class="spinner" hidden></span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Pilih Folder Tujuan Upload -->
+  <div id="upload-dest-picker-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="upload-dest-picker-title" hidden>
+    <div class="modal-content">
+      <div class="modal-header">
+        <button type="button" class="modal-back" id="btn-back-upload-dest-picker" aria-label="Kembali ke folder induk">&lsaquo;</button>
+        <h3 id="upload-dest-picker-title">Pilih Folder Tujuan</h3>
+        <button class="modal-close" id="btn-close-upload-dest-picker" aria-label="Tutup">&times;</button>
+      </div>
+      <div class="modal-body picker-body">
+        <nav id="upload-dest-picker-breadcrumb" class="breadcrumb"></nav>
+        <button id="btn-select-upload-current-folder" class="btn btn-primary btn-sm" type="button">Pilih folder ini</button>
+        <ul id="upload-dest-picker-list" class="file-list"></ul>
       </div>
     </div>
   </div>

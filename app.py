@@ -12,6 +12,13 @@ from mpv_controller import make_controller, VIDEO_ROOT, ALLOWED_EXT, safe_path
 from precision_scheduler import PrecisionScheduler, parse_playlist_text, CCTV_LIVE
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024
+
+
+@app.errorhandler(413)
+def request_too_large(_error):
+    return jsonify({"error": "File terlalu besar. Batas upload aplikasi adalah 2 GiB."}), 413
+
 
 # --- Config (override via environment variables, see README) ---
 app.secret_key = os.environ.get("DASHBOARD_SECRET_KEY", "please-change-this-secret-key")
@@ -221,6 +228,44 @@ def api_browse():
         "folders": folders,
         "files": files,
     })
+
+
+@app.route("/api/upload-video", methods=["POST"])
+@login_required
+def api_upload_video():
+    uploads = request.files.getlist("files")
+    destination = request.form.get("path", "")
+    uploads = [uploaded for uploaded in uploads if uploaded and uploaded.filename]
+    if not uploads:
+        return jsonify({"error": "Pilih satu atau lebih file video"}), 400
+
+    try:
+        destination_path = safe_path(destination)
+    except (TypeError, ValueError):
+        return jsonify({"error": "Folder tujuan tidak valid"}), 400
+    if not os.path.isdir(destination_path):
+        return jsonify({"error": "Folder tujuan tidak ditemukan"}), 404
+
+    targets = []
+    for uploaded in uploads:
+        filename = os.path.basename(uploaded.filename.replace("\\", "/"))
+        if not filename.lower().endswith(ALLOWED_EXT):
+            return jsonify({"error": f"Format video tidak didukung: {filename}"}), 400
+        target_path = os.path.join(destination_path, filename)
+        if os.path.exists(target_path) or any(target_path == existing for existing, _ in targets):
+            return jsonify({"error": f"File dengan nama yang sama sudah ada: {filename}"}), 409
+        targets.append((target_path, uploaded))
+
+    try:
+        for target_path, uploaded in targets:
+            uploaded.save(target_path)
+    except OSError as error:
+        for target_path, _uploaded in targets:
+            if os.path.exists(target_path):
+                os.remove(target_path)
+        return jsonify({"error": f"Gagal menyimpan video: {error}"}), 500
+
+    return jsonify({"message": "Video berhasil diunggah", "count": len(targets)})
 
 
 @app.route("/api/video-duration", methods=["POST"])
