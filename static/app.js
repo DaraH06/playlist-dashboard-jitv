@@ -276,94 +276,26 @@ function initUploadModal() {
   const destination = document.getElementById("upload-destination");
   const submit = document.getElementById("btn-submit-upload");
   const message = document.getElementById("upload-message");
-  const pickerModal = document.getElementById("upload-dest-picker-modal");
-  const pickerBreadcrumb = document.getElementById("upload-dest-picker-breadcrumb");
-  const pickerList = document.getElementById("upload-dest-picker-list");
-  let pickerPath = "";
-  if (!modal || !form || !fileInput || !destination || !submit || !message || !pickerModal || !pickerBreadcrumb || !pickerList) return;
+  if (!modal || !form || !fileInput || !destination || !submit || !message) return;
 
   const close = () => {
     modal.classList.remove("open");
     modal.hidden = true;
   };
-  const closePicker = () => {
-    pickerModal.classList.remove("open");
-    pickerModal.hidden = true;
-  };
   const open = () => {
-    destination.value = currentBrowsePath;
+    destination.value = "";
     modal.hidden = false;
     modal.classList.add("open");
     fileInput.focus();
-  };
-  const selectPickerFolder = () => {
-    destination.value = pickerPath;
-    closePicker();
-  };
-  const pickerGoBack = () => {
-    if (!pickerPath) return;
-    const parent = pickerPath.split('/').slice(0, -1).join('/');
-    pickerBrowseTo(parent);
-  };
-  const pickerBrowseTo = async path => {
-    pickerPath = path;
-    pickerList.replaceChildren(makeTreeMessage("Memuat folder…"));
-    try {
-      const data = await api("/api/browse?path=" + encodeURIComponent(path));
-      const crumbs = [{ name: "Semua Video", path: "" }, ...data.crumbs];
-      pickerBreadcrumb.replaceChildren();
-      crumbs.forEach((crumb, index) => {
-        if (index) pickerBreadcrumb.appendChild(document.createTextNode(" / "));
-        const link = document.createElement("a");
-        link.href = "#";
-        link.textContent = crumb.name;
-        link.onclick = event => { event.preventDefault(); pickerBrowseTo(crumb.path); };
-        pickerBreadcrumb.appendChild(link);
-      });
-      pickerList.replaceChildren();
-      if (!data.folders.length) pickerList.appendChild(makeTreeMessage("Tidak ada subfolder"));
-      data.folders.forEach(folder => {
-        const item = document.createElement("li");
-        const name = document.createElement("span");
-        name.className = "file-name folder-name";
-        name.textContent = `📁 ${folder.name}`;
-        const actions = document.createElement("div");
-        actions.className = "upload-picker-actions";
-        const browse = document.createElement("button");
-        browse.type = "button";
-        browse.className = "btn btn-secondary btn-sm";
-        browse.textContent = "Buka";
-        browse.onclick = () => pickerBrowseTo(folder.path);
-        const choose = document.createElement("button");
-        choose.type = "button";
-        choose.className = "btn btn-primary btn-sm";
-        choose.textContent = "Pilih";
-        choose.onclick = () => { pickerPath = folder.path; selectPickerFolder(); };
-        actions.append(browse, choose);
-        item.append(name, actions);
-        pickerList.appendChild(item);
-      });
-    } catch (error) {
-      pickerList.replaceChildren(makeTreeMessage(`Gagal memuat folder: ${error.message}`));
-    }
   };
 
   document.getElementById("btn-open-upload-modal").addEventListener("click", open);
   document.getElementById("btn-close-upload-modal").addEventListener("click", close);
   document.getElementById("btn-cancel-upload").addEventListener("click", close);
-  document.getElementById("btn-browse-upload-dest").addEventListener("click", () => {
-    pickerModal.hidden = false;
-    pickerModal.classList.add("open");
-    pickerBrowseTo(destination.value);
-  });
-  document.getElementById("btn-back-upload-dest-picker").addEventListener("click", pickerGoBack);
-  document.getElementById("btn-close-upload-dest-picker").addEventListener("click", closePicker);
-  document.getElementById("btn-select-upload-current-folder").addEventListener("click", selectPickerFolder);
-  pickerModal.addEventListener("click", event => { if (event.target === pickerModal) closePicker(); });
+
   modal.addEventListener("click", event => { if (event.target === modal) close(); });
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && !pickerModal.hidden) closePicker();
-    else if (event.key === "Escape" && !modal.hidden) close();
+    if (event.key === "Escape" && !modal.hidden) close();
   });
   submit.addEventListener("click", async () => {
     if (!form.reportValidity()) return;
@@ -387,7 +319,7 @@ function initUploadModal() {
       if (!response.ok) throw new Error(result.error || "Unggahan gagal");
       browseCache.clear();
       browseErrors.clear();
-      await browseTo(currentBrowsePath, true);
+      await browseTo("", true);
       form.reset();
       close();
     } catch (error) {

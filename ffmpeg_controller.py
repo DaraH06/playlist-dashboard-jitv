@@ -41,9 +41,86 @@ HEIGHT       = os.environ.get("VIDEO_HEIGHT", "1080")
 BITRATE      = os.environ.get("VIDEO_BITRATE", "8500k")
 AUDIO_SAMPLE = os.environ.get("AUDIO_SAMPLE_RATE", "48000")
 AUDIO_BITRATE= os.environ.get("AUDIO_BITRATE", "128k")
+VIDEO_ROOT = os.environ.get("VIDEO_ROOT", "/mnt/videoserver")
+UPLOAD_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads")
+UPLOAD_PREFIX = "uploads"
+ALLOWED_EXT = (".mp4", ".mkv", ".avi", ".mov", ".ts", ".m4v")
 
-# Re-use the duration formatter from mpv_controller.
-from mpv_controller import format_duration
+
+def ensure_upload_root():
+    os.makedirs(UPLOAD_ROOT, mode=0o777, exist_ok=True)
+    os.chmod(UPLOAD_ROOT, 0o777)
+
+
+def video_roots():
+    roots = [("", VIDEO_ROOT)]
+    if os.path.realpath(UPLOAD_ROOT) != os.path.realpath(VIDEO_ROOT):
+        roots.append((UPLOAD_PREFIX, UPLOAD_ROOT))
+    return roots
+
+
+def safe_path(rel_path):
+    rel_path = (rel_path or "").replace("\\", "/").lstrip("/")
+    prefix, separator, remainder = rel_path.partition("/")
+    root = UPLOAD_ROOT if prefix == UPLOAD_PREFIX else VIDEO_ROOT
+    relative_path = remainder if prefix == UPLOAD_PREFIX and separator else ("" if prefix == UPLOAD_PREFIX else rel_path)
+    full_path = os.path.realpath(os.path.join(root, relative_path))
+    root = os.path.realpath(root)
+    if full_path != root and not full_path.startswith(root + os.sep):
+        raise ValueError("path escapes video root")
+    return full_path
+
+
+def relative_video_path(full_path):
+    full_path = os.path.realpath(full_path)
+    for prefix, root in video_roots():
+        root = os.path.realpath(root)
+        if full_path == root or full_path.startswith(root + os.sep):
+            relative_path = os.path.relpath(full_path, root).replace(os.sep, "/")
+            if prefix:
+                return prefix if relative_path == "." else f"{prefix}/{relative_path}"
+            return "" if relative_path == "." else relative_path
+    raise ValueError("path is outside configured video roots")
+
+
+def iter_video_files():
+    for _prefix, root in video_roots():
+        for directory, _subdirs, filenames in os.walk(root):
+            for filename in filenames:
+                if filename.lower().endswith(ALLOWED_EXT):
+                    full_path = os.path.join(directory, filename)
+                    yield full_path, relative_video_path(full_path)
+
+
+def browse_video_path(rel_path):
+    rel_path = (rel_path or "").replace("\\", "/").strip("/")
+    if not rel_path:
+        return [(root, "") for _prefix, root in video_roots()]
+    prefix, separator, remainder = rel_path.partition("/")
+    if prefix == UPLOAD_PREFIX:
+        return [(UPLOAD_ROOT, remainder if separator else "")]
+    return [(VIDEO_ROOT, rel_path)]
+
+
+def safe_upload_path(rel_path):
+    rel_path = (rel_path or "").replace("\\", "/").lstrip("/")
+    full_path = os.path.realpath(os.path.join(UPLOAD_ROOT, rel_path))
+    root = os.path.realpath(UPLOAD_ROOT)
+    if full_path != root and not full_path.startswith(root + os.sep):
+        raise ValueError("path escapes upload root")
+    return full_path
+
+
+def format_duration(seconds):
+    if seconds is None:
+        return "--:--"
+    seconds = int(round(seconds))
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+ensure_upload_root()
 
 # Berapa detik tunggu sebelum retry saat FFmpeg gagal konek ke RTMP.
 _RETRY_INTERVAL = 5

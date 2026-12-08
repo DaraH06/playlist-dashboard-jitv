@@ -8,7 +8,10 @@ import io
 from functools import wraps
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
-from mpv_controller import make_controller, VIDEO_ROOT, ALLOWED_EXT, safe_path
+from ffmpeg_controller import (
+    FFmpegController, VIDEO_ROOT, ALLOWED_EXT, safe_path, safe_upload_path,
+    iter_video_files, browse_video_path, relative_video_path,
+)
 from precision_scheduler import PrecisionScheduler, parse_playlist_text, CCTV_LIVE
 
 app = Flask(__name__)
@@ -97,7 +100,7 @@ def redact_stream_url(url):
     return urlunsplit((parts.scheme, f"{parts.username or '***'}:***@{host}", parts.path, parts.query, parts.fragment))
 
 _, _, _, _, startup_output_url = get_stream_output_config()
-mpv = make_controller(rtmp_url=startup_output_url)
+mpv = FFmpegController(rtmp_url=startup_output_url)
 
 def resolve_playlist_paths(items):
     """Turn a list of relative paths into full paths, silently
@@ -184,35 +187,41 @@ def api_browse():
     rel_path = request.args.get("path", "")
     query = request.args.get("q", "").strip().lower()
     try:
-        full_dir = safe_path(rel_path)
-    except ValueError:
+        roots = browse_video_path(rel_path)
+    except (TypeError, ValueError):
         return jsonify({"error": "invalid path"}), 400
 
-    if not os.path.isdir(full_dir):
+    roots = [(root, path) for root, path in roots if os.path.isdir(os.path.join(root, path))]
+    if not roots:
         return jsonify({"error": "not a directory"}), 404
 
     folders = []
     files = []
     if query:
-        # Recursive search across the video library
-        for dirpath, _dirnames, filenames in os.walk(full_dir):
-            for name in filenames:
-                if name.lower().endswith(ALLOWED_EXT) and query in name.lower():
-                    rel = os.path.relpath(os.path.join(dirpath, name), VIDEO_ROOT)
-                    files.append({"name": name, "path": rel.replace("\\", "/")})
+        for root_path, root_rel in roots:
+            for dirpath, _dirnames, filenames in os.walk(os.path.join(root_path, root_rel)):
+                for name in filenames:
+                    if name.lower().endswith(ALLOWED_EXT) and query in name.lower():
+                        full_path = os.path.join(dirpath, name)
+                        files.append({"name": name, "path": relative_video_path(full_path)})
     else:
-        try:
-            entries = sorted(os.listdir(full_dir), key=str.lower)
-        except OSError as e:
-            return jsonify({"error": str(e)}), 500
+        for root_path, root_rel in roots:
+            try:
+                entries = sorted(os.listdir(os.path.join(root_path, root_rel)), key=str.lower)
+            except OSError as error:
+                return jsonify({"error": str(error)}), 500
 
-        for name in entries:
-            full = os.path.join(full_dir, name)
-            entry_rel = os.path.join(rel_path, name).replace("\\", "/").lstrip("/")
-            if os.path.isdir(full):
-                folders.append({"name": name, "path": entry_rel})
-            elif os.path.isfile(full) and name.lower().endswith(ALLOWED_EXT):
-                files.append({"name": name, "path": entry_rel})
+            for name in entries:
+                full_path = os.path.join(root_path, root_rel, name)
+                if os.path.isdir(full_path):
+                    folders.append({"name": name, "path": relative_video_path(full_path)})
+                elif os.path.isfile(full_path) and name.lower().endswith(ALLOWED_EXT):
+                    files.append({"name": name, "path": relative_video_path(full_path)})
+
+    folders = list({folder["path"]: folder for folder in folders}.values())
+    files = list({file["path"]: file for file in files}.values())
+    folders.sort(key=lambda folder: folder["name"].lower())
+    files.sort(key=lambda file: file["name"].lower())
 
     # breadcrumb segments for the current path
     parts = [p for p in rel_path.split("/") if p]
@@ -240,11 +249,11 @@ def api_upload_video():
         return jsonify({"error": "Pilih satu atau lebih file video"}), 400
 
     try:
-        destination_path = safe_path(destination)
+        destination_path = safe_upload_path(destination)
     except (TypeError, ValueError):
-        return jsonify({"error": "Folder tujuan tidak valid"}), 400
+        return jsonify({"error": "Folder tujuan upload tidak valid"}), 400
     if not os.path.isdir(destination_path):
-        return jsonify({"error": "Folder tujuan tidak ditemukan"}), 404
+        return jsonify({"error": "Folder tujuan upload tidak ditemukan"}), 404
 
     targets = []
     for uploaded in uploads:
@@ -265,7 +274,11 @@ def api_upload_video():
                 os.remove(target_path)
         return jsonify({"error": f"Gagal menyimpan video: {error}"}), 500
 
-    return jsonify({"message": "Video berhasil diunggah", "count": len(targets)})
+    return jsonify({
+        "message": "Video berhasil diunggah",
+        "count": len(targets),
+        "paths": [relative_video_path(target) for target, _ in targets],
+    })
 
 
 @app.route("/api/video-duration", methods=["POST"])
@@ -325,12 +338,8 @@ def api_import_playlist():
     # relatif), supaya baris yang cuma nama file saja tetap bisa ketemu
     # walau videonya ada di subfolder yang dalam.
     filename_index = {}
-    for dirpath, _dirnames, filenames in os.walk(VIDEO_ROOT):
-        for fname in filenames:
-            if fname.lower().endswith(ALLOWED_EXT):
-                rel = os.path.relpath(os.path.join(dirpath, fname), VIDEO_ROOT)
-                rel = rel.replace("\\", "/")
-                filename_index.setdefault(fname.lower(), rel)
+    for full_path, rel in iter_video_files():
+        filename_index.setdefault(os.path.basename(full_path).lower(), rel)
 
     matched = []
     not_found = []
@@ -627,11 +636,8 @@ def api_import_zip_playlists():
     # Index nama file video sekali jalan (dipakai ulang untuk semua
     # file yang diupload, supaya tidak scan network share berkali-kali).
     filename_index = {}
-    for dirpath, _dirnames, filenames in os.walk(VIDEO_ROOT):
-        for fname in filenames:
-            if fname.lower().endswith(ALLOWED_EXT):
-                rel = os.path.relpath(os.path.join(dirpath, fname), VIDEO_ROOT)
-                filename_index.setdefault(fname.lower(), rel.replace("\\", "/"))
+    for full_path, rel in iter_video_files():
+        filename_index.setdefault(os.path.basename(full_path).lower(), rel)
 
     results = []
     errors = []
@@ -750,7 +756,7 @@ def api_save_created_playlist():
                 return jsonify({"error": "Path video tidak valid"}), 400
             if not os.path.isfile(full_path):
                 return jsonify({"error": f"Video tidak ditemukan: {item.get('name', '')}"}), 400
-            normalized_path = os.path.relpath(full_path, VIDEO_ROOT).replace(os.sep, "/")
+            normalized_path = relative_video_path(full_path)
             content = f"UTF8{normalized_path}"
             precision_entries.append({
                 "start": start_seconds, "duration": duration, "end": start_seconds + duration,
