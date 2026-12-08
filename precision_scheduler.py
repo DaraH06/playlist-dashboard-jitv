@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 from logger import scheduler_logger
+from ffmpeg_controller import safe_path
 
 # Jam dipatok eksplisit ke WIB (UTC+7), TIDAK ikut timezone sistem.
 # try:
@@ -85,9 +86,10 @@ def parse_playlist_text(text, video_root, safe_path_fn, filename_index):
             full = None
 
         if full and os.path.isfile(full):
+            from ffmpeg_controller import relative_video_path
             entries.append({
                 "start": start, "duration": duration, "end": start + duration,
-                "type": "video", "path": cleaned, "label": os.path.basename(cleaned),
+                "type": "video", "path": relative_video_path(full), "label": os.path.basename(cleaned),
             })
             continue
 
@@ -409,7 +411,7 @@ class PrecisionScheduler:
                     current_duration = active['duration']
 
                     if active["type"] == "video":
-                        full = os.path.join(self.video_root, active["path"])
+                        full = safe_path(active["path"])
                         self.controller.load_file_and_seek(
                             full,
                             float(active["elapsed"]),
