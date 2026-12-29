@@ -22,6 +22,7 @@ Environment variables yang dibaca
   DASHBOARD_VIDEO_ROOT Root folder video (dipakai untuk validasi path).
 """
 import os
+import select
 import subprocess
 import threading
 import time
@@ -135,7 +136,7 @@ def _build_source_cmd(input_path, seek_seconds, encoder, fps, loop=False):
     """Source process: read file/stream -> normalize -> mpegts -> pipe:1."""
     is_stream = input_path.startswith(("rtmp://", "srt://", "http://", "https://"))
 
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y"]
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "warning", "-stats", "-y"]
 
     if loop and not is_stream:
         cmd += ["-stream_loop", "-1"]
@@ -191,13 +192,14 @@ def _build_publisher_cmd(rtmp_url):
         "ffmpeg", "-hide_banner", "-y",
         "-f", "mpegts",
         "-analyzeduration", "5000000", "-probesize", "5000000",
-        "-fflags", "+genpts+igndts",
+        "-fflags", "+genpts+igndts+discardcorrupt",
         "-i", "pipe:0",
         "-c:v", "copy",
         "-bsf:v", "h264_mp4toannexb",
         "-c:a", "copy",
         "-max_interleave_delta", "0",
         "-fflags", "+genpts+igndts",
+        "-flush_packets", "1",
     ]
     if rtmp_url.startswith("rtsp://"):
         cmd += ["-f", "rtsp", "-rtsp_transport", "tcp", rtmp_url]
@@ -329,8 +331,8 @@ class FFmpegController:
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
-                    text=False, # binary pipe
-                    bufsize=1
+                    text=False,
+                    bufsize=65536
                 )
 
                 # Monitor publisher stderr
@@ -495,7 +497,7 @@ class FFmpegController:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=False,
-                    bufsize=1
+                    bufsize=65536
                 )
             except FileNotFoundError:
                 ffmpeg_logger.error("ERROR: FFmpeg command not found!")
@@ -524,8 +526,12 @@ class FFmpegController:
                 self._bridge_thread.start()
 
     def _bridge_loop(self):
-        """Bridge source data to publisher, pausing briefly after output cutover."""
+        """Bridge source data to publisher without forcing full-chunk stalls."""
         chunk_size = int(os.environ.get("CHUNK_ALIGN", "42112"))
+        last_metric_log = time.monotonic()
+        bytes_forwarded = 0
+        max_read_ms = 0.0
+        max_write_ms = 0.0
 
         while not self._stop_bridge:
             with self._lock:
@@ -542,10 +548,17 @@ class FFmpegController:
                 continue
 
             try:
-                data = source.stdout.read(chunk_size)
-                if not data:
-                    time.sleep(0.01)
+                ready, _, _ = select.select([source.stdout], [], [], 0.1)
+                if not ready:
                     continue
+                read_start = time.monotonic()
+                data = os.read(source.stdout.fileno(), chunk_size)
+                read_ms = (time.monotonic() - read_start) * 1000.0
+                if not data:
+                    continue
+                if read_ms > max_read_ms:
+                    max_read_ms = read_ms
+
                 with self._cutover_lock:
                     with self._lock:
                         if self._cutover_in_progress:
@@ -553,8 +566,22 @@ class FFmpegController:
                         if self._source_proc is not source or self._publisher_proc is not publisher:
                             continue
                         if publisher.poll() is None and publisher.stdin:
+                            write_start = time.monotonic()
                             publisher.stdin.write(data)
-                            publisher.stdin.flush()
+                            write_ms = (time.monotonic() - write_start) * 1000.0
+                            if write_ms > max_write_ms:
+                                max_write_ms = write_ms
+                            bytes_forwarded += len(data)
+
+                now = time.monotonic()
+                if now - last_metric_log >= 5.0:
+                    ffmpeg_logger.info(
+                        f"Bridge stats: forwarded={bytes_forwarded}B max_read={max_read_ms:.1f}ms max_write={max_write_ms:.1f}ms"
+                    )
+                    last_metric_log = now
+                    bytes_forwarded = 0
+                    max_read_ms = 0.0
+                    max_write_ms = 0.0
             except (BrokenPipeError, OSError, ValueError) as error:
                 ffmpeg_logger.warning(f"Bridge write failed: {error}")
                 time.sleep(0.1)
@@ -716,7 +743,7 @@ class FFmpegController:
         _retry_count = 0
 
         while True:
-            time.sleep(1)
+            time.sleep(0.1)
             now = time.monotonic()
             elapsed = now - _last_tick
             _last_tick = now
