@@ -172,7 +172,7 @@ def _build_source_cmd(input_path, seek_seconds, encoder, fps, loop=False):
         "-bsf:v", "h264_mp4toannexb"
     ]
     if actual_encoder == "libx264":
-        cmd += ["-preset", "veryfast"]
+        cmd += ["-preset", "superfast"]
 
     # Audio normalization
     cmd += ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ar", AUDIO_SAMPLE, "-ac", "2",
