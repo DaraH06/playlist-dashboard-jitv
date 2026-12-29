@@ -28,6 +28,7 @@ class BridgeCheck(unittest.TestCase):
         self.assertIn(ffmpeg_controller.WIDTH, video_filter)
         self.assertIn(str(ffmpeg_controller.FPS), video_filter)
         self.assertEqual(source_cmd[source_cmd.index("-b:a") + 1], ffmpeg_controller.AUDIO_BITRATE)
+        self.assertEqual(source_cmd[source_cmd.index("-preset") + 1], "superfast")
         self.assertIn("+genpts+igndts+discardcorrupt", publisher_cmd)
         self.assertEqual(publisher_cmd[publisher_cmd.index("-flush_packets") + 1], "1")
 
