@@ -1,8 +1,28 @@
 # Raspi Playlist Dashboard (JITV Playout System)
 
-Web dashboard otomatis berbasis **Mode Jadwal Presisi (Precision Playout)** untuk penyiaran video di Raspberry Pi maupun server streaming. Sistem ini dirancang untuk operasional 24/7: memutar program video sesuai timecode harian (WIB), menangani pergantian jadwal secara mandiri, mendukung video pengganti (*fallback*) untuk slot jeda atau Live CCTV, serta menyediakan pilihan *dual backend* player (**MPV** untuk output HDMI fisik atau **FFmpeg** untuk streaming RTMP langsung tanpa display).
+Web dashboard otomatis berbasis **Mode Jadwal Presisi (Precision Playout)** untuk penyiaran video di Raspberry Pi maupun server streaming. Sistem ini dirancang untuk operasional 24/7: memutar program video sesuai timecode harian (WIB), menangani pergantian jadwal secara mandiri, mendukung video pengganti (*fallback*) untuk slot jeda atau Live CCTV, serta berjalan pada backend **FFmpeg headless** (streaming langsung ke server RTMP/RTSP tanpa display atau hardware encoder eksternal).
 
 ---
+
+## Kondisi & fitur saat ini
+
+- **PrecisionScheduler** menjalankan rundown `.playlist`, `.ply`, `.txt`, atau `.zip` mengikuti waktu WIB. Saat restart di tengah jadwal, playback langsung seek ke posisi yang sesuai waktu dinding.
+- **FFmpeg headless** memakai proses source dan publisher terpisah, dihubungkan melalui MPEG-TS pipe.
+- **Fallback videos** diputar round-robin pada gap, file missing, atau slot live yang tidak diteruskan sebagai stream.
+- Dashboard menyediakan rundown per tanggal, status current/upcoming, upload video ke root terpisah, dan pengaturan output streaming runtime (URL RTMP/RTSP atau YouTube).
+- Output baru diterapkan saat boundary source berikutnya; URL/stream key aktif disimpan di `settings.json`, dengan `RTMP_TARGET` sebagai fallback.
+
+---
+
+## 1. Fitur Utama & Cara Kerja
+
+- **Playout Otomatis Berbasis Jadwal Presisi (`PrecisionScheduler`)**:
+  Penayangan berjalan otomatis mengikuti rundown harian. Jam tayang dicocokkan dengan jam dinding WIB. Setelah restart, player seek ke detik jadwal yang seharusnya berjalan.
+- **FFmpeg Headless**: backend produksi mengirim source melalui MPEG-TS pipe ke publisher. `MEDIA_PLAYER=ffmpeg`.
+- **Fallback Videos**: fallback round-robin menjaga output tetap berisi saat gap atau file missing.
+- **Rundown Interaktif**: tabel jam tayang, judul, durasi, dan status file/live.
+- **Output Streaming Runtime**: operator dapat menyimpan target RTMP/RTSP atau YouTube lewat dashboard.
+- **Upload Video**: video diunggah ke folder `UPLOAD_ROOT` terpisah dari library utama.
 
 ## 1. Fitur Utama & Cara Kerja
 
@@ -20,88 +40,64 @@ Web dashboard otomatis berbasis **Mode Jadwal Presisi (Precision Playout)** untu
 
 ---
 
-## 2. Instalasi di Raspberry Pi
+## 2. Menjalankan dengan Docker Compose
+
+Siapkan `.env` berdasarkan `.env.example`, lalu isi kredensial dan target stream. Jangan commit `.env` produksi.
 
 ```bash
-# 1. Salin folder proyek ke Raspberry Pi (misal ke /home/eksan/raspi-dashboard)
-scp -r raspi-dashboard eksan@<ip-pi>:/home/eksan/
-
-# 2. SSH ke Raspberry Pi dan masuk ke folder proyek
-ssh eksan@<ip-pi>
-cd /home/eksan/raspi-dashboard
-
-# 3. Buat virtual environment & install dependency
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-
-# 4. Install MPV dan/atau FFmpeg sesuai backend yang akan digunakan
-sudo apt update
-sudo apt install -y mpv ffmpeg
+docker compose up --build -d
+docker logs -f playout_app
 ```
+
+Dashboard tersedia di `http://<host>:8043` (port container `8043`, lihat `docker-compose.yml`). Compose memasang `VIDEO_ROOT`, `UPLOAD_ROOT`, dan folder project sebagai volume.
 
 ---
 
-## 3. Set Username & Password
+## 3. Environment Variables
 
-Hindari menggunakan kredensial default. Generate password hash dengan script Python:
-
-```bash
-source venv/bin/activate
-python3 -c "from werkzeug.security import generate_password_hash; print(generate_password_hash('PASSWORD_KAMU'))"
-```
-
-Simpan string hash yang dihasilkan (format `scrypt:...` atau `pbkdf2:...`) ke environment variable `DASHBOARD_PASSWORD_HASH`.
-
----
-
-## 4. Konfigurasi (Environment Variables)
-
-Aplikasi membaca konfigurasi melalui environment variables:
-
-| Variabel | Default | Keterangan |
+| Variabel | Contoh/default | Keterangan |
 |---|---|---|
-| `DASHBOARD_USERNAME` | `admin` | Username login dashboard web |
-| `DASHBOARD_PASSWORD_HASH` | (hash dari `changeme123`) | Hash password admin (**Wajib diganti**) |
-| `DASHBOARD_SECRET_KEY` | `please-change-this-secret-key` | Secret key session Flask (**Wajib diganti**) |
-| `DASHBOARD_VIDEO_ROOT` | `/mnt/videoserver` | Folder root pustaka video (lokal / mount Samba) |
-| `DASHBOARD_PLAYER` | (auto / `mpv`) | Backend player: `mpv` (HDMI/Mock) atau `ffmpeg` (RTMP headless) |
-| `DASHBOARD_RTMP_URL` | `""` | URL RTMP tujuan publish (wajib diisi jika `DASHBOARD_PLAYER=ffmpeg`) |
-| `DASHBOARD_ENCODER` | `libx264` | Video encoder untuk FFmpeg (`h264_v4l2m2m`, `libx264`, atau `copy`) |
-| `DASHBOARD_FPS` | `25` | Output frame rate untuk streaming FFmpeg |
-| `VIDEO_DELAY` | `3` | Delay buffer output FFmpeg dalam detik |
-| `CCTV_RTMP` | `rtmp://172.16.16.222:1935/live/livecctv` | URL RTMP relay sumber live CCTV bila tersedia |
+| `MEDIA_PLAYER` | `ffmpeg` | Backend player produksi |
+| `RTMP_TARGET` | `rtmp://host:1935/live/key` | Target publisher fallback dari `settings.json` |
+| `CCTV_RTMP` | `rtmp://172.16.16.222:1935/live/livecctv` | Relay stream CCTV |
+| `VIDEO_ROOT` | `/mnt/videoserver` | Root library video |
+| `UPLOAD_ROOT` | `/app/uploads` | Root upload di container |
+| `HOST_VIDEO_ROOT` | host path | Sumber mount untuk `VIDEO_ROOT` di Compose |
+| `HOST_UPLOAD_ROOT` | `./uploads` | Sumber mount untuk `UPLOAD_ROOT` di Compose |
+| `CHUNK_ALIGN` | `96256` | Buffer FFmpeg bridge |
+| `ENCODER` | `libx264` | Video encoder |
+| `FPS` | `25` | Output frame rate |
+| `VIDEO_WIDTH` / `VIDEO_HEIGHT` | `1920` / `1080` | Resolusi output |
+| `VIDEO_BITRATE` | `8500k` | Video bitrate |
+| `AUDIO_SAMPLE_RATE` | `48000` | Sample rate audio |
+| `AUDIO_BITRATE` | `128k` | Audio bitrate |
+| `DASHBOARD_USERNAME` | `admin` | Login username |
+| `DASHBOARD_PASSWORD_HASH` | generated hash | Hash password Werkzeug |
+| `DASHBOARD_SECRET_KEY` | random string | Flask session signing key |
 
-### Contoh Menjalankan Manual (Testing / Development):
+Generate nilai rahasia di environment tepercaya:
 
-**Mode MPV (Hardware/Display):**
 ```bash
-export DASHBOARD_USERNAME="admin"
-export DASHBOARD_PASSWORD_HASH='hasil-hash-password'
-export DASHBOARD_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-export DASHBOARD_VIDEO_ROOT="/mnt/videoserver"
-export DASHBOARD_PLAYER="mpv"
-python3 app.py
+python3 -c "from werkzeug.security import generate_password_hash; print(generate_password_hash('PASSWORD_KAMU'))"
+python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-**Mode FFmpeg (RTMP Headless):**
-```bash
-export DASHBOARD_USERNAME="admin"
-export DASHBOARD_PASSWORD_HASH='hasil-hash-password'
-export DASHBOARD_SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-export DASHBOARD_VIDEO_ROOT="/mnt/videoserver"
-export DASHBOARD_PLAYER="ffmpeg"
-export DASHBOARD_RTMP_URL="rtmp://server-tujuan:1935/live/jitv"
-export DASHBOARD_ENCODER="h264_v4l2m2m"
-export DASHBOARD_FPS="25"
-python3 app.py
-```
-
-Buka browser ke `http://<ip-perangkat>:5000`.
+Jangan menaruh nilai rahasia atau URL stream produksi di dokumentasi maupun Git publik.
 
 ---
 
-## 5. Panduan Operasional Dashboard
+## 4. Operasional Dashboard
+
+1. **Impor rundown** — pilih `.zip`, `.playlist`, `.ply`, atau `.txt`, lalu jalankan impor. File di dalam ZIP dapat memuat rundown beberapa tanggal. Format utama: `HH:MM:SS:FF<TAB>HH:MM:SS:FF<TAB>UTF8<path>`; baris `srt://...` merepresentasikan slot live.
+2. **Lihat rundown** — buka tampilan Rundown untuk memeriksa jam WIB, program, durasi, serta status file.
+3. **Atur fallback** — pilih video dari browser folder pada panel Video Pengganti.
+4. **Ganti target output** — gunakan panel Output Streaming untuk URL custom atau YouTube. Perubahan diterapkan di boundary video berikutnya.
+5. **Upload video** — pilih folder tujuan melalui browser, lalu upload. Batas request aplikasi 2 GiB; file yang diunggah disimpan di root upload terpisah.
+6. **Pantau playout** — status player dan panel current/played/upcoming menampilkan keadaan jadwal.
+
+---
+
+## 5. Generator Playlist
 
 1. **Impor Jadwal Harian**:
    - Di panel **Playlist Tersimpan**, pilih file jadwal melalui tombol input.
@@ -120,52 +116,51 @@ Buka browser ke `http://<ip-perangkat>:5000`.
 
 ---
 
-## 6. Uji Coba Playlist Presisi & Generator Lokal
+## 5. Generator Playlist
 
-Untuk membuat file jadwal presisi `.playlist` dari folder video lokal menggunakan durasi riil video (dibaca via `ffprobe`):
+`generate_playlist.py` membuat timecode dari durasi yang dibaca `ffprobe`:
 
-```powershell
-python generate_playlist.py `
-  --video-dir "D:\TestVideo" `
-  --start-time "06:00:00" `
-  --date "2026-09-23" `
-  --output "2026-09-23.playlist"
+```bash
+python3 generate_playlist.py \
+  --video-dir "/path/to/videos" \
+  --start-time "06:00:00" \
+  --date "2026-12-31" \
+  --output "2026-12-31.playlist"
 ```
 
-Jika menguji penayangan FFmpeg secara lokal di Windows:
-1. Jalankan server RTMP lokal seperti **MediaMTX**.
-2. Set variabel environment:
-   ```powershell
-   $env:DASHBOARD_VIDEO_ROOT = "D:\TestVideo"
-   $env:DASHBOARD_PLAYER = "ffmpeg"
-   $env:DASHBOARD_RTMP_URL = "rtmp://127.0.0.1:1935/live/jitv"
-   $env:DASHBOARD_ENCODER = "libx264"
-   python app.py
-   ```
-3. Putar stream RTMP melalui VLC (`rtmp://127.0.0.1:1935/live/jitv`) atau WebRTC/HLS MediaMTX.
+Untuk uji streaming lokal, jalankan server RTMP seperti MediaMTX dan arahkan `RTMP_TARGET` ke target lokal.
 
 ---
 
-## 7. Menjalankan Otomatis Saat Boot (Systemd)
+## 6. Deployment Server
 
-Service systemd memastikan dashboard dan background playout selalu aktif kembali setelah reboot:
+Akses SSH server perlu diminta ke Salsa/Ipin dan mendapat izin Pak Eksan.
 
-1. Edit file `raspi-dashboard.service` sesuai konfigurasi server/Pi kamu:
-   - Ganti `DASHBOARD_PASSWORD_HASH` dan `DASHBOARD_SECRET_KEY`.
-   - Sesuaikan `DASHBOARD_VIDEO_ROOT` dengan mount point video (`/mnt/videoserver`).
-   - Pilih backend `DASHBOARD_PLAYER=mpv` atau `DASHBOARD_PLAYER=ffmpeg`.
-   - Jika memakai FFmpeg, isi `DASHBOARD_RTMP_URL` dan `DASHBOARD_ENCODER`.
-2. Pasang dan aktifkan service:
-   ```bash
-   sudo cp raspi-dashboard.service /etc/systemd/system/
-   sudo systemctl daemon-reload
-   sudo systemctl enable raspi-dashboard
-   sudo systemctl restart raspi-dashboard
-   ```
-3. Cek status service:
-   ```bash
-   sudo systemctl status raspi-dashboard
-   ```
+```bash
+cd playlist-dashboard-jitv
+git pull
+sudo docker compose up --build -d
+```
+
+Pastikan `.env`, mount video, dan volume upload tetap tersedia saat rebuild. Periksa status/log container setelah deploy.
+
+---
+
+## 7. Troubleshooting
+
+| Log | Kegunaan |
+|---|---|
+| `log_ffmpeg.log` | Aktivitas umum FFmpeg |
+| `stats_ffmpeg_src.log` | FFmpeg source: pembacaan video ke pipe |
+| `stats_ffmpeg_pub.log` | FFmpeg publisher: pengiriman ke target |
+
+```bash
+docker logs -f playout_app
+docker exec -it playout_app sh
+htop
+```
+
+Untuk masalah frontend, periksa DevTools **Console** dan **Network**. Untuk file missing, cek mount `VIDEO_ROOT`, path pada rundown, dan akses baca user container. Untuk stream putus, periksa log publisher dan keterjangkauan target output.
 
 ---
 
@@ -173,27 +168,29 @@ Service systemd memastikan dashboard dan background playout selalu aktif kembali
 
 ```text
 playlist-dashboard-jitv/
-├── app.py                      # Server Flask, routing web & REST API
-├── precision_scheduler.py      # Mesin utama jadwal presisi berbasis jam dinding WIB
-├── mpv_controller.py           # Controller player MPV (IPC socket) + factory make_controller()
-├── ffmpeg_controller.py        # Controller player FFmpeg headless + RTMP publisher
-├── generate_playlist.py        # Script CLI pembuat .playlist presisi via ffprobe
-├── requirements.txt            # Daftar pustaka Python yang dibutuhkan
-├── raspi-dashboard.service     # Unit file systemd untuk auto-start Raspberry Pi
-├── settings.json               # Konfigurasi persistensi lokal (ambang refresh player)
-├── templates/
-│   ├── login.html              # Template halaman login
-│   └── dashboard.html          # Template halaman utama dashboard
-└── static/
-    ├── style.css               # Desain antarmuka dashboard (dark theme)
-    └── app.js                  # Logika JavaScript frontend, polling status, & modal
+├── app.py
+├── precision_scheduler.py
+├── ffmpeg_controller.py
+├── mpv_controller.py
+├── generate_playlist.py
+├── logger.py
+├── requirements.txt
+├── Dockerfile
+├── docker-compose.yml
+├── .env.example
+├── raspi-dashboard.service.example
+├── precision_playlists.json
+├── fallback_videos.json
+├── templates/ (dashboard.html, form.html, login.html)
+└── static/ (app.js, style.css)
 ```
 
 ---
 
-## 9. Catatan & Keamanan
+## 9. Catatan Operasional & Keamanan
 
-- **Format Video yang Didukung**: `.mp4`, `.mkv`, `.avi`, `.mov`, `.ts`, `.m4v`.
-- **Path Sandboxing**: Penelusuran folder dibatasi hanya di dalam direktori `DASHBOARD_VIDEO_ROOT`. Upaya *path traversal* (seperti `../`) ditolak secara otomatis.
-- **Kredensial & URL RTMP**: Jangan mencantumkan URL RTMP produksi, stream key, ataupun hash password ke dalam commit Git publik. Gunakan environment variables atau systemd drop-in override (`sudo systemctl edit raspi-dashboard`).
-- **Akses Jaringan**: Dashboard belum memiliki enkripsi HTTPS bawaan. Jika diakses melalui jaringan publik atau internet, tempatkan aplikasi di belakang reverse proxy (seperti Nginx) dengan SSL/TLS atau gunakan SSH tunneling.
+- Format video yang dikenali: `.mp4`, `.mkv`, `.avi`, `.mov`, `.ts`, `.m4v`.
+- Video library dan upload menggunakan root terpisah; Compose memetakan host path melalui `HOST_VIDEO_ROOT` dan `HOST_UPLOAD_ROOT`.
+- `settings.json` menyimpan pengaturan output streaming; `RTMP_TARGET` menjadi fallback awal.
+- Jangan paparkan dashboard langsung ke internet tanpa kontrol akses jaringan/TLS. Aplikasi tidak menyediakan HTTPS bawaan.
+- Handover server operasional: lihat `HANDOVER.md`.
